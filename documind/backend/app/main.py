@@ -13,9 +13,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from groq import Groq
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session as DBSession
 
+from . import actions
 from .auth import current_user, get_db, hasher, token
 from .db import Chunk, Conversation, Document, Message, User, init_db
 from .tasks import embed, enqueue_ingest, open_pdf, resume_unfinished
@@ -53,6 +54,12 @@ class Query(BaseModel):
     question: str = Field(min_length=2, max_length=4000)
     document_ids: list[int] = Field(min_length=1, max_length=20)
     conversation_id: int | None = None
+    # Optional document shortcut (see actions.py). Omitted for normal questions.
+    action: actions.Action | None = None
+
+
+class Rename(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
 
 
 @app.get("/health")
@@ -242,6 +249,33 @@ def _pdf_response(doc):
     )
 
 
+def _spread_chunks(db: DBSession, document_id: int, limit: int):
+    """Up to `limit` chunks evenly spaced through a document, in reading order.
+    The first chunk (title / abstract) is always included."""
+    ids = db.scalars(
+        select(Chunk.id)
+        .where(Chunk.document_id == document_id)
+        .order_by(Chunk.page_number, Chunk.id)
+    ).all()
+    if len(ids) > limit:
+        step = len(ids) / limit
+        ids = [ids[int(i * step)] for i in range(limit)]
+    if not ids:
+        return []
+    return db.execute(
+        select(Chunk, Document.filename)
+        .join(Document, Chunk.document_id == Document.id)
+        .where(Chunk.id.in_(ids))
+        .order_by(Chunk.page_number, Chunk.id)
+    ).all()
+
+
+def _task_block(action: str | None) -> str:
+    if not action:
+        return ""
+    return f"TASK:\n{actions.INSTRUCTIONS[action]}\n{actions.COVERAGE_NOTE}\n\n"
+
+
 @app.post("/query")
 def query(
     data: Query,
@@ -268,13 +302,17 @@ def query(
     per_document_limit = max(1, max_sources // len(selected_ids))
 
     for document_id in selected_ids:
-        results = db.execute(
-            select(Chunk, Document.filename)
-            .join(Document, Chunk.document_id == Document.id)
-            .where(Chunk.document_id == document_id)
-            .order_by(Chunk.embedding.cosine_distance(vector))
-            .limit(per_document_limit)
-        ).all()
+        if data.action:
+            # Whole-document shortcuts: excerpts spread across the document.
+            results = _spread_chunks(db, document_id, per_document_limit)
+        else:
+            results = db.execute(
+                select(Chunk, Document.filename)
+                .join(Document, Chunk.document_id == Document.id)
+                .where(Chunk.document_id == document_id)
+                .order_by(Chunk.embedding.cosine_distance(vector))
+                .limit(per_document_limit)
+            ).all()
         for chunk, filename in results:
             if chunk.id not in seen_chunk_ids:
                 chunks.append((chunk, filename))
@@ -330,8 +368,7 @@ When summarizing a research paper:
 - Explain its limitations.
 - Avoid overstating conclusions.
 
-SUPPLIED SOURCES:
-""" + context
+""" + _task_block(data.action) + "SUPPLIED SOURCES:\n" + context
 
     if not os.getenv("GROQ_API_KEY"):
         raise HTTPException(503, "Set GROQ_API_KEY to enable generation")
@@ -346,6 +383,8 @@ SUPPLIED SOURCES:
         conv = Conversation(user_id=user.id, title=data.question[:100])
         db.add(conv)
         db.flush()
+    else:
+        conv.updated_at = func.now()
 
     db.add(Message(conversation_id=conv.id, role="user", content=data.question))
     db.commit()
@@ -466,9 +505,57 @@ def conversations(
     convs = db.scalars(
         select(Conversation)
         .where(Conversation.user_id == user.id)
-        .order_by(Conversation.id.desc())
+        .order_by(Conversation.updated_at.desc().nulls_last(), Conversation.id.desc())
     ).all()
-    return [{"id": c.id, "title": c.title} for c in convs]
+    return [_conversation_summary(c) for c in convs]
+
+
+def _conversation_summary(c: Conversation) -> dict:
+    return {
+        "id": c.id,
+        "title": c.title,
+        "created_at": c.created_at.isoformat() if c.created_at else None,
+        "updated_at": c.updated_at.isoformat() if c.updated_at else None,
+    }
+
+
+def _own_conversation(conv_id: int, user: User, db: DBSession) -> Conversation:
+    conv = db.get(Conversation, conv_id)
+    if not conv or conv.user_id != user.id:
+        raise HTTPException(404, "Conversation not found")
+    return conv
+
+
+@app.patch("/conversations/{conv_id}")
+def rename_conversation(
+    conv_id: int,
+    data: Rename,
+    user: User = Depends(current_user),
+    db: DBSession = Depends(get_db),
+):
+    title = " ".join(data.title.split())
+    if not title:
+        raise HTTPException(422, "Title cannot be empty")
+    conv = _own_conversation(conv_id, user, db)
+    conv.title = title
+    db.commit()
+    db.refresh(conv)
+    return _conversation_summary(conv)
+
+
+@app.delete("/conversations/{conv_id}")
+def delete_conversation(
+    conv_id: int,
+    user: User = Depends(current_user),
+    db: DBSession = Depends(get_db),
+):
+    conv = _own_conversation(conv_id, user, db)
+    # messages.conversation_id has no ON DELETE CASCADE, so remove the
+    # messages first, in the same transaction as the conversation.
+    db.execute(delete(Message).where(Message.conversation_id == conv.id))
+    db.delete(conv)
+    db.commit()
+    return {"id": conv_id, "deleted": True}
 
 
 @app.get("/conversations/{conv_id}")

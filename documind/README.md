@@ -3,7 +3,7 @@
 
 **DocuMind** is a full-stack AI research assistant that transforms PDF documents into an interactive, evidence-backed knowledge base.
 
-Built using **Next.js, FastAPI, PostgreSQL with pgvector, Redis, Celery, SentenceTransformers, and Groq**, DocuMind allows users to upload research papers, ask natural-language questions, compare multiple documents, and receive AI-generated answers with clickable source citations.
+Built using **Next.js, FastAPI, PostgreSQL with pgvector, Celery, Redis, fastembed, and Groq**, DocuMind allows users to upload research papers, ask natural-language questions, compare multiple documents, and receive AI-generated answers with clickable source citations.
 
 Unlike a general-purpose chatbot, DocuMind uses **Retrieval-Augmented Generation (RAG)** to ground its responses in the user's uploaded documents.
 
@@ -15,16 +15,19 @@ Unlike a general-purpose chatbot, DocuMind uses **Retrieval-Augmented Generation
 
 ## Key Features
 
-- **PDF Upload & Processing** — Upload research papers and automatically extract, chunk, and index their contents.
-- **AI-Powered Question Answering** — Ask questions in natural language and receive document-grounded responses.
-- **Multi-Document Research** — Compare findings, methodologies, and limitations across multiple PDFs.
-- **Semantic Search** — Retrieve relevant passages using vector embeddings and cosine similarity.
-- **Clickable Source Citations** — Trace AI-generated answers back to the original document and page.
-- **Real-Time Response Streaming** — Display AI-generated responses progressively using Server-Sent Events (SSE).
-- **Secure Authentication** — User registration and login using JWT-based authentication.
-- **Conversation History** — Continue previous research discussions.
-- **Research Report Exports** — Export answers as PDF, Word-compatible documents, or Markdown.
-- **Background PDF Processing** — Process document ingestion asynchronously with Celery and Redis.
+- **PDF Upload & Processing** — Upload PDFs up to 25 MB. Text is extracted page by page, split into passages, embedded, and indexed in the background, with live status updates (queued → processing → ready).
+- **AI-Powered Question Answering** — Ask questions in natural language and get answers drawn only from the selected documents. A strict system prompt tells the model not to invent findings, statistics, or citations.
+- **Multi-Document Research** — Select up to 20 documents and compare findings, methodologies, and limitations across them. Retrieval reserves passages from each selected document so one paper can't crowd out the others.
+- **Semantic Search** — Questions and passages are compared as vector embeddings using cosine similarity in pgvector.
+- **Clickable Source Citations** — Each `[n]` marker in an answer opens the original PDF at the cited page. Every answer lists the documents and pages it drew on, with the pages it cites highlighted, and each source passage can be read on its own.
+- **Document Shortcuts** — One-click Summarize, Explain simply, Key points, Study notes, Quiz me, Flashcards, and Dates, names & stats. They use the same retrieval and model as questions, with excerpts spread across the whole document.
+- **Real-Time Response Streaming** — Answers appear as they are generated, using Server-Sent Events (SSE).
+- **Formatted Answers** — Answers render as Markdown, including tables and lists, with HTML sanitization.
+- **Authentication** — Email and password accounts with Argon2 password hashing and JWT sessions. Each user sees only their own documents and conversations.
+- **Conversation Management** — Every question and answer is saved. Search chats by title, browse them grouped into Today, Previous 7 days and Older, and rename or permanently delete them (after a confirmation) from a three-dot menu.
+- **Research Report Exports** — Export a whole conversation or a single answer, with its sources, as Markdown or as a formatted PDF through the browser's print dialog. Single answers can also be saved as a Word-compatible `.doc` file.
+- **Ambient Background** — Subtle animated waves with a Start / Pause control. The choice is remembered, and the waves start paused for people who prefer reduced motion.
+- **Background PDF Processing** — Ingestion runs on a Celery worker with Redis, or on a background thread inside the API when Redis isn't configured.
 
 ---
 
@@ -32,15 +35,17 @@ Unlike a general-purpose chatbot, DocuMind uses **Retrieval-Augmented Generation
 
 | Layer | Technologies |
 |---|---|
-| Frontend | Next.js 15, React, TypeScript |
-| Backend | Python, FastAPI |
+| Frontend | Next.js 15, React 19, TypeScript, react-markdown |
+| Backend | Python, FastAPI, SQLAlchemy |
 | Database | PostgreSQL, pgvector |
+| PDF Parsing | PyMuPDF |
+| Embeddings | fastembed (ONNX Runtime), BAAI/bge-small-en-v1.5 |
 | AI Inference | Groq API, GPT-OSS 20B |
-| Embeddings | SentenceTransformers, BAAI/bge-small-en-v1.5 |
-| Background Jobs | Celery, Redis |
-| Authentication | JWT |
+| Background Jobs | Celery, Redis (optional) |
+| Authentication | JWT, Argon2 password hashing |
 | Communication | REST API, Server-Sent Events |
 | Containerization | Docker, Docker Compose |
+| Hosting | Vercel, Render, Neon |
 
 ---
 
@@ -48,15 +53,15 @@ Unlike a general-purpose chatbot, DocuMind uses **Retrieval-Augmented Generation
 
 DocuMind implements a Retrieval-Augmented Generation pipeline:
 
-1. **Document ingestion:** Users upload PDFs through the web interface.
-2. **Text extraction:** The backend extracts text from each PDF, preserving page references.
-3. **Chunking:** Extracted text is divided into overlapping passages.
-4. **Embedding generation:** SentenceTransformers converts each passage into a semantic vector.
-5. **Vector storage:** Embeddings and document metadata are stored in PostgreSQL with pgvector.
+1. **Document ingestion:** Users upload PDFs through the web interface. The API validates each file and stores it in PostgreSQL.
+2. **Text extraction:** PyMuPDF extracts the text of each page, keeping page numbers.
+3. **Chunking:** Each page is split into passages of about 1,100 characters with 180 characters of overlap, broken at word boundaries.
+4. **Embedding generation:** fastembed runs the BAAI/bge-small-en-v1.5 model to turn each passage into a 384-dimension vector.
+5. **Vector storage:** Vectors, passage text, and page numbers are stored in PostgreSQL with pgvector.
 6. **Semantic retrieval:** A user's question is embedded and compared against indexed passages using cosine similarity.
-7. **Multi-document retrieval:** Relevant passages are collected across selected documents to support comparative questions.
-8. **Grounded generation:** Retrieved passages are supplied to the language model as supporting context.
-9. **Streaming and citations:** The answer streams to the frontend, alongside source references that link back to PDF pages.
+7. **Multi-document retrieval:** Each selected document gets a share of the 12 context slots, and any remaining slots go to the best passages overall.
+8. **Grounded generation:** The retrieved passages are sent to GPT-OSS 20B on Groq, with instructions to answer only from them and to cite each claim.
+9. **Streaming and citations:** The sources are sent first, then the answer streams token by token. Both are saved to the conversation.
 
 ### System Architecture
 
@@ -65,7 +70,7 @@ DocuMind implements a Retrieval-Augmented Generation pipeline:
                    |    Next.js Client   |
                    |  Upload / Chat UI   |
                    +----------+----------+
-                              |
+                              |  REST + SSE
                               v
                    +---------------------+
                    |     FastAPI API     |
@@ -76,19 +81,20 @@ DocuMind implements a Retrieval-Augmented Generation pipeline:
               |                                |
               v                                v
     +------------------+             +------------------+
-    |   Redis + Celery |             | PostgreSQL       |
-    | Background Jobs  |             | + pgvector       |
-    +---------+--------+             +------------------+
-              |                                ^
+    |  Celery + Redis  |             |    PostgreSQL    |
+    |  (or in-process  |             |    + pgvector    |
+    |  thread)         |             +------------------+
+    +---------+--------+                       ^
+              |                                |
               v                                |
     +------------------+                       |
-    | PDF Extraction   |-----------------------+
+    | PDF extraction   |-----------------------+
     | Chunking +       |
     | Embeddings       |
     +------------------+
 
-    Query -> Semantic Retrieval -> Groq LLM
-          -> SSE Streaming -> Cited Answer
+    Query -> Embed -> pgvector retrieval -> Groq LLM
+          -> SSE streaming -> Cited answer
 ```
 
 ---
@@ -107,13 +113,13 @@ DocuMind implements a Retrieval-Augmented Generation pipeline:
 
 **Challenge:** Delivering progressively generated answers while maintaining conversation state and source references.
 
-**Solution:** Implemented Server-Sent Events between FastAPI and Next.js, separating source metadata, response tokens, and completion events.
+**Solution:** Implemented Server-Sent Events between FastAPI and Next.js, separating source metadata, response tokens, and completion events. After the stream ends, the frontend reloads the saved answer from the server, so a dropped connection doesn't lose the response.
 
 ### 3. Asynchronous Document Ingestion
 
 **Challenge:** PDF extraction and embedding generation can be computationally expensive and should not block HTTP requests.
 
-**Solution:** Used Celery workers with Redis to process documents in the background and track ingestion status.
+**Solution:** Used Celery workers with Redis to process documents in the background and track ingestion status. When `REDIS_URL` isn't set, ingestion runs on a background thread inside the API instead, and documents left unfinished by a restart are queued again on startup.
 
 ### 4. Traceable AI Responses
 
@@ -121,36 +127,45 @@ DocuMind implements a Retrieval-Augmented Generation pipeline:
 
 **Solution:** Stored document IDs, chunk IDs, and page numbers alongside retrieved passages, enabling clickable source references in the frontend.
 
+### 5. Running on a 512 MB Free Server
+
+**Challenge:** PyTorch-based embedding libraries need more memory than a free hosting tier provides.
+
+**Solution:** Ran the same bge-small model through fastembed on ONNX Runtime, embedded passages in small batches, and built the model into the Docker image to shorten cold starts. PDFs are stored in PostgreSQL, so they survive redeploys and are visible to both the API and the worker.
+
 ---
 
 ## Getting Started
 
 ### Prerequisites
 
-- Docker
-- Docker Compose
+- Docker and Docker Compose
 - A Groq API key
 
-### Local Setup
+### Run with Docker Compose
 
 **1. Clone the repository**
 
 ```bash
-git clone https://github.com/emmankhattak/documind.git
-cd documind
+git clone https://github.com/emmankhattak/docu-mind.git
+cd docu-mind/documind
 ```
 
 **2. Configure environment variables**
 
-Create the required `.env` configuration using the environment variables documented in the project.
+```bash
+cp .env.example .env
+```
 
-Never commit real API keys, JWT secrets, or database credentials.
+Open `.env` and set `GROQ_API_KEY` and a long random `JWT_SECRET`. Never commit real API keys, JWT secrets, or database credentials.
 
 **3. Start the application**
 
 ```bash
 docker compose up --build -d
 ```
+
+This starts five services: PostgreSQL with pgvector, Redis, the API, a Celery worker, and the web app. The database tables and the pgvector extension are created automatically on first start.
 
 **4. Open DocuMind**
 
@@ -160,7 +175,99 @@ Visit:
 http://localhost:3000
 ```
 
-Upload a PDF, wait for processing to complete, and start asking research questions.
+The API runs at `http://localhost:8000`, with interactive API docs at `http://localhost:8000/docs`.
+
+Upload a PDF, wait until it shows **ready**, select it, and start asking research questions.
+
+### Run without Docker
+
+You need Python 3.11+, Node.js 20+, and a PostgreSQL database with the pgvector extension available.
+
+**Backend**
+
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env             # fill in DATABASE_URL, JWT_SECRET, GROQ_API_KEY
+uvicorn app.main:app --reload --env-file .env
+```
+
+Without `REDIS_URL`, PDFs are processed in a background thread, so no Redis or worker is needed. The embedding model (about 130 MB) downloads to `backend/.models` on first use.
+
+**Frontend**
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+The frontend calls `http://localhost:8000` by default. Set `NEXT_PUBLIC_API_URL` to point it at a different API.
+
+### Environment Variables
+
+| Variable | Used by | Purpose |
+|---|---|---|
+| `GROQ_API_KEY` | API | Required to generate answers |
+| `JWT_SECRET` | API | Required. Signs login tokens and PDF links |
+| `DATABASE_URL` | API, worker | PostgreSQL connection string. `postgres://` and `postgresql://` URLs both work |
+| `REDIS_URL` | API, worker | Optional. When set, PDFs are processed by the Celery worker; when unset, by a thread inside the API |
+| `CORS_ORIGINS` | API | Comma-separated frontend URLs allowed to call the API. Default: `http://localhost:3000` |
+| `NEXT_PUBLIC_API_URL` | Frontend | API base URL. Built into the frontend at build time |
+| `CELERY_CONCURRENCY` | Worker | Optional. Number of PDFs processed at once. Default: `1` |
+
+### Deployment
+
+[DEPLOY.md](DEPLOY.md) describes a free deployment: frontend on Vercel, API on Render, and database on Neon. That setup runs without Redis and processes PDFs inside the API.
+
+---
+
+## API Reference
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/auth/signup` | Create an account and return a JWT |
+| `POST` | `/auth/login` | Log in and return a JWT |
+| `GET` | `/documents` | List your documents and their processing status |
+| `POST` | `/documents/upload` | Upload a PDF |
+| `GET` | `/documents/{id}/status` | Processing status of one document |
+| `GET` | `/documents/{id}/pages/{page}` | Extracted text of one page |
+| `GET` | `/documents/{id}/pdf` | The original PDF |
+| `GET` | `/documents/{id}/pdf-link` | A 10-minute link for opening the PDF in the browser |
+| `POST` | `/query` | Ask a question, or run a document shortcut by adding `action`. Streams sources, answer tokens, and completion over SSE |
+| `GET` | `/conversations` | List your conversations, most recently active first |
+| `GET` | `/conversations/{id}` | Messages and citations in one conversation |
+| `PATCH` | `/conversations/{id}` | Rename a conversation |
+| `DELETE` | `/conversations/{id}` | Permanently delete a conversation and its messages |
+| `GET` | `/health` | Health check |
+
+All endpoints except signup, login, and health require an `Authorization: Bearer <token>` header.
+
+---
+
+## Project Structure
+
+```text
+documind/
+├── backend/
+│   ├── app/
+│   │   ├── main.py       # API routes: auth, documents, query streaming, conversations
+│   │   ├── actions.py    # Instructions for the document shortcuts
+│   │   ├── tasks.py      # PDF extraction, chunking, embeddings, background ingestion
+│   │   ├── db.py         # Database models and pgvector setup
+│   │   └── auth.py       # Password hashing and JWT helpers
+│   ├── Dockerfile
+│   └── requirements.txt
+├── frontend/
+│   ├── app/page.tsx      # The main UI: login, upload, chat, citations, exports
+│   ├── components/       # Conversation list, shortcuts, sources, dialogs, waves, print view
+│   ├── lib/              # Shared types, export and helper functions
+│   └── Dockerfile
+├── docker-compose.yml
+└── DEPLOY.md
+```
 
 ---
 
@@ -177,12 +284,15 @@ Add screenshots showing:
 
 ## Future Improvements
 
+- Conversation memory, so follow-up questions can build on earlier answers
+- Deleting documents
 - Hybrid keyword and semantic retrieval
 - Reranking for higher-precision document search
 - Automated citation-grounding evaluation
 - Support for scanned PDFs through OCR
 - Expanded document format support
-- Cloud deployment and scalable document storage
+- Native `.docx` and formatted PDF exports
+- Object storage for uploaded files instead of PostgreSQL
 
 ---
 
@@ -199,4 +309,3 @@ DocuMind reflects my interest in building AI applications that go beyond simple 
 - [LinkedIn](https://www.linkedin.com/in/emman-khattak)
 - [GitHub](https://github.com/emmankhattak)
 - [Portfolio](https://portfolio-ten-blond-72.vercel.app)
-

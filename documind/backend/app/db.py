@@ -100,6 +100,11 @@ class Conversation(Base):
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     title = Column(String(255), default="Research conversation")
+    # Nullable: conversations created before these columns existed keep NULL
+    # (the sidebar lists them under "Older") instead of all looking brand new.
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # Bumped whenever a question is asked, so the sidebar can sort by activity.
+    updated_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class Message(Base):
@@ -118,3 +123,8 @@ def init_db():
     # create_all doesn't add columns to tables that already exist
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS pdf_data BYTEA"))
+        # Conversation timestamps. Added without a default first so existing rows
+        # stay NULL (unknown age), then the default applies to new rows only.
+        for column in ("created_at", "updated_at"):
+            conn.execute(text(f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {column} TIMESTAMPTZ"))
+            conn.execute(text(f"ALTER TABLE conversations ALTER COLUMN {column} SET DEFAULT now()"))
