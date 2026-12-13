@@ -11,6 +11,10 @@ RUN python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-smal
 
 COPY app ./app
 
+# Fewer glibc memory pools: stops a multi-threaded server from slowly growing
+# its memory, which matters on a 512 MB free instance.
+ENV MALLOC_ARENA_MAX=2
+
 # Render/Railway/Koyeb all set $PORT. Locally it falls back to 8000.
 # Without REDIS_URL, PDFs are processed in a background thread inside this process.
 # With REDIS_URL (docker compose), run a separate worker:

@@ -15,7 +15,7 @@ Unlike a general-purpose chatbot, DocuMind uses **Retrieval-Augmented Generation
 
 ## Key Features
 
-- **PDF Upload & Processing** — Upload PDFs up to 25 MB. Text is extracted page by page, split into passages, embedded, and indexed in the background, with live status updates (queued → processing → ready).
+- **PDF Upload & Processing** — Upload PDFs up to 25 MB and 100 pages. Text is extracted page by page, split into passages, embedded, and indexed in the background, with live status updates (queued → processing → ready). Documents can be deleted after a confirmation.
 - **AI-Powered Question Answering** — Ask questions in natural language and get answers drawn only from the selected documents. A strict system prompt tells the model not to invent findings, statistics, or citations.
 - **Multi-Document Research** — Select up to 20 documents and compare findings, methodologies, and limitations across them. Retrieval reserves passages from each selected document so one paper can't crowd out the others.
 - **Semantic Search** — Questions and passages are compared as vector embeddings using cosine similarity in pgvector.
@@ -28,6 +28,7 @@ Unlike a general-purpose chatbot, DocuMind uses **Retrieval-Augmented Generation
 - **Research Report Exports** — Export a whole conversation or a single answer, with its sources, as Markdown or as a formatted PDF through the browser's print dialog. Single answers can also be saved as a Word-compatible `.doc` file.
 - **Ambient Background** — Subtle animated waves with a Start / Pause control. The choice is remembered, and the waves start paused for people who prefer reduced motion.
 - **Background PDF Processing** — Ingestion runs on a Celery worker with Redis, or on a background thread inside the API when Redis isn't configured.
+- **Fair-Use Limits** — Per-user limits on documents, storage, and daily questions, a size cap for the whole database, and throttled logins and sign-ups keep a public demo inside free-tier quotas. Every limit can be changed with an environment variable.
 
 ---
 
@@ -119,7 +120,7 @@ DocuMind implements a Retrieval-Augmented Generation pipeline:
 
 **Challenge:** PDF extraction and embedding generation can be computationally expensive and should not block HTTP requests.
 
-**Solution:** Used Celery workers with Redis to process documents in the background and track ingestion status. When `REDIS_URL` isn't set, ingestion runs on a background thread inside the API instead, and documents left unfinished by a restart are queued again on startup.
+**Solution:** Used Celery workers with Redis to process documents in the background and track ingestion status. When `REDIS_URL` isn't set, ingestion runs on a background thread inside the API instead, and documents left unfinished by a restart are queued again on startup. A document interrupted twice (for example because it ran the server out of memory) is marked failed instead of being retried on every restart.
 
 ### 4. Traceable AI Responses
 
@@ -129,9 +130,9 @@ DocuMind implements a Retrieval-Augmented Generation pipeline:
 
 ### 5. Running on a 512 MB Free Server
 
-**Challenge:** PyTorch-based embedding libraries need more memory than a free hosting tier provides.
+**Challenge:** PyTorch-based embedding libraries need more memory than a free hosting tier provides, and even with a lighter runtime a single large PDF could run the server out of memory.
 
-**Solution:** Ran the same bge-small model through fastembed on ONNX Runtime, embedded passages in small batches, and built the model into the Docker image to shorten cold starts. PDFs are stored in PostgreSQL, so they survive redeploys and are visible to both the API and the worker.
+**Solution:** Ran the same bge-small model through fastembed on ONNX Runtime with its memory arena turned off, embedded passages four at a time, and stored each batch as soon as it was ready, so a long PDF is never held in memory all at once. The model is built into the Docker image to shorten cold starts. In a container limited to 512 MB, a 10-page paper peaked at about 320 MB, and a 400-page, 20 MB PDF was processed completely at a peak of about 430 MB (before these changes it crashed the server within seconds). If a PDF still stops the server, it is retried once and then marked failed, so it can't keep restarting the server. PDFs are stored in PostgreSQL, so they survive redeploys and are visible to both the API and the worker.
 
 ---
 
@@ -218,6 +219,19 @@ The frontend calls `http://localhost:8000` by default. Set `NEXT_PUBLIC_API_URL`
 | `NEXT_PUBLIC_API_URL` | Frontend | API base URL. Built into the frontend at build time |
 | `CELERY_CONCURRENCY` | Worker | Optional. Number of PDFs processed at once. Default: `1` |
 
+Optional usage limits for the API (`0` turns a limit off):
+
+| Variable | Default | Limit |
+|---|---|---|
+| `MAX_UPLOAD_MB` | `25` | Size of one PDF |
+| `MAX_PDF_PAGES` | `100` | Pages in one PDF |
+| `MAX_DOCUMENTS_PER_USER` | `20` | Documents each user can keep |
+| `MAX_STORAGE_MB_PER_USER` | `50` | PDF storage per user |
+| `MAX_DATABASE_MB` | `800` | Uploads pause when the whole database reaches this size |
+| `MAX_QUESTIONS_PER_DAY` | `25` | Questions and shortcuts per user per day |
+| `LOGIN_FAILURES_PER_15_MIN` | `5` | Wrong passwords before an email is locked for 15 minutes |
+| `SIGNUPS_PER_IP_PER_HOUR` | `5` | New accounts per network per hour |
+
 ### Deployment
 
 [DEPLOY.md](DEPLOY.md) describes a free deployment: frontend on Vercel, API on Render, and database on Neon. That setup runs without Redis and processes PDFs inside the API.
@@ -232,6 +246,7 @@ The frontend calls `http://localhost:8000` by default. Set `NEXT_PUBLIC_API_URL`
 | `POST` | `/auth/login` | Log in and return a JWT |
 | `GET` | `/documents` | List your documents and their processing status |
 | `POST` | `/documents/upload` | Upload a PDF |
+| `DELETE` | `/documents/{id}` | Permanently delete a document and its search index |
 | `GET` | `/documents/{id}/status` | Processing status of one document |
 | `GET` | `/documents/{id}/pages/{page}` | Extracted text of one page |
 | `GET` | `/documents/{id}/pdf` | The original PDF |
@@ -256,6 +271,7 @@ documind/
 │   │   ├── main.py       # API routes: auth, documents, query streaming, conversations
 │   │   ├── actions.py    # Instructions for the document shortcuts
 │   │   ├── tasks.py      # PDF extraction, chunking, embeddings, background ingestion
+│   │   ├── limits.py     # Usage limits and login/sign-up throttling
 │   │   ├── db.py         # Database models and pgvector setup
 │   │   └── auth.py       # Password hashing and JWT helpers
 │   ├── Dockerfile

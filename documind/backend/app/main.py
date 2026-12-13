@@ -8,15 +8,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+import fitz
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from groq import Groq
+from groq import APIConnectionError, APIStatusError, AuthenticationError, Groq, RateLimitError
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session as DBSession
 
-from . import actions
+from . import actions, limits
 from .auth import current_user, get_db, hasher, token
 from .db import Chunk, Conversation, Document, Message, User, init_db
 from .tasks import embed, enqueue_ingest, open_pdf, resume_unfinished
@@ -47,7 +48,7 @@ app.add_middleware(
 
 class Credentials(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=8, max_length=128)
 
 
 class Query(BaseModel):
@@ -67,22 +68,45 @@ def health():
     return {"status": "ok"}
 
 
+login_failures = limits.Throttle(limits.LOGIN_FAILURES_PER_15_MIN, 15 * 60)
+signups = limits.Throttle(limits.SIGNUPS_PER_IP_PER_HOUR, 60 * 60)
+
+
+def _client_ip(request: Request) -> str:
+    # Hosting platforms put the visitor's address in X-Forwarded-For.
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+
+
 @app.post("/auth/signup")
-def signup(data: Credentials, db: DBSession = Depends(get_db)):
+def signup(data: Credentials, request: Request, db: DBSession = Depends(get_db)):
+    ip = _client_ip(request)
+    wait = signups.retry_after(ip)
+    if wait:
+        raise HTTPException(429, f"Too many new accounts from your network. Try again in {limits.minutes(wait)}.")
     if db.scalar(select(User).where(User.email == data.email)):
         raise HTTPException(409, "Email already registered")
     user = User(email=data.email, password_hash=hasher.hash(data.password))
     db.add(user)
     db.commit()
     db.refresh(user)
+    signups.hit(ip)
     return {"access_token": token(user.id), "token_type": "bearer"}
 
 
 @app.post("/auth/login")
 def login(data: Credentials, db: DBSession = Depends(get_db)):
+    # Slow down password guessing: a few wrong passwords lock that email
+    # for a while (kept in memory, so it resets if the server restarts).
+    key = data.email.lower()
+    wait = login_failures.retry_after(key)
+    if wait:
+        raise HTTPException(429, f"Too many failed attempts. Try again in {limits.minutes(wait)}.")
     user = db.scalar(select(User).where(User.email == data.email))
     if not user or not hasher.verify(data.password, user.password_hash):
+        login_failures.hit(key)
         raise HTTPException(401, "Invalid credentials")
+    login_failures.reset(key)
     return {"access_token": token(user.id), "token_type": "bearer"}
 
 
@@ -111,21 +135,57 @@ async def upload(
 ):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(400, "PDF required")
+    _check_upload_room(db, user)
 
-    data = bytearray()
+    max_bytes = limits.MAX_UPLOAD_MB * 1024 * 1024
+    parts, size = [], 0
     while part := await file.read(1024 * 1024):
-        data += part
-        if len(data) > 25 * 1024 * 1024:
-            raise HTTPException(413, "25MB limit")
+        size += len(part)
+        if max_bytes and size > max_bytes:
+            raise HTTPException(413, f"PDFs can be up to {limits.MAX_UPLOAD_MB} MB.")
+        parts.append(part)
+    data = b"".join(parts)
+    del parts
 
     if not data.startswith(b"%PDF-"):
         raise HTTPException(400, "Invalid PDF")
+
+    # Check the page count now, so an oversized PDF is refused straight away
+    # instead of failing (or exhausting the server) during processing.
+    try:
+        with fitz.open(stream=data, filetype="pdf") as pdf:
+            page_count = len(pdf)
+            locked = pdf.needs_pass
+    except Exception:
+        raise HTTPException(400, "This file couldn't be read as a PDF.")
+    if page_count == 0:
+        raise HTTPException(400, "This file couldn't be read as a PDF.")
+    if locked:
+        raise HTTPException(400, "Password-protected PDFs aren't supported. Remove the password and upload it again.")
+    if limits.MAX_PDF_PAGES and page_count > limits.MAX_PDF_PAGES:
+        raise HTTPException(
+            413,
+            f"This PDF has {page_count} pages; the limit is {limits.MAX_PDF_PAGES}. "
+            "Split it into smaller parts and upload those.",
+        )
+    if limits.MAX_STORAGE_MB_PER_USER:
+        used = db.scalar(
+            select(func.coalesce(func.sum(func.octet_length(Document.pdf_data)), 0))
+            .where(Document.user_id == user.id)
+        )
+        if used + len(data) > limits.MAX_STORAGE_MB_PER_USER * 1024 * 1024:
+            raise HTTPException(
+                403,
+                f"This upload would go over your {limits.MAX_STORAGE_MB_PER_USER} MB of storage. "
+                "Delete a document to make room.",
+            )
 
     doc = Document(
         user_id=user.id,
         filename=Path(file.filename).name[:255],
         filepath=str(uuid.uuid4()) + ".pdf",
-        pdf_data=bytes(data),
+        pdf_data=data,
+        page_count=page_count,
         status="queued",
     )
     db.add(doc)
@@ -133,6 +193,42 @@ async def upload(
     db.refresh(doc)
     enqueue_ingest(doc.id)
     return {"id": doc.id, "status": doc.status}
+
+
+def _check_upload_room(db: DBSession, user: User):
+    if limits.MAX_DOCUMENTS_PER_USER:
+        count = db.scalar(select(func.count(Document.id)).where(Document.user_id == user.id))
+        if count >= limits.MAX_DOCUMENTS_PER_USER:
+            raise HTTPException(
+                403,
+                f"You can keep up to {limits.MAX_DOCUMENTS_PER_USER} documents. "
+                "Delete one to upload another.",
+            )
+    if limits.MAX_DATABASE_MB:
+        size = db.scalar(text("SELECT pg_database_size(current_database())"))
+        if size > limits.MAX_DATABASE_MB * 1024 * 1024:
+            logger.warning("Uploads paused: database is %s MB", size // (1024 * 1024))
+            raise HTTPException(
+                503,
+                "Storage for this free demo is full, so new uploads are paused. "
+                "You can still ask questions about your existing documents.",
+            )
+
+
+@app.delete("/documents/{doc_id}")
+def delete_document(
+    doc_id: int,
+    user: User = Depends(current_user),
+    db: DBSession = Depends(get_db),
+):
+    doc = db.get(Document, doc_id)
+    if not doc or doc.user_id != user.id:
+        raise HTTPException(404, "Document not found")
+    # Chats that cited it keep their text; their links to it just stop working.
+    db.execute(delete(Chunk).where(Chunk.document_id == doc_id))
+    db.delete(doc)
+    db.commit()
+    return {"id": doc_id, "deleted": True}
 
 
 @app.get("/documents/{doc_id}/status")
@@ -276,6 +372,62 @@ def _task_block(action: str | None) -> str:
     return f"TASK:\n{actions.INSTRUCTIONS[action]}\n{actions.COVERAGE_NOTE}\n\n"
 
 
+# One statement, so two questions sent at the same moment can't both slip
+# under the limit. The window starts with the first question and lasts a day.
+# (In SET, every column reference means the row's value before the update.)
+_USE_QUESTION = text("""
+    UPDATE users SET
+        question_count = CASE WHEN question_window_start IS NULL
+                                OR question_window_start <= now() - interval '1 day'
+                              THEN 1 ELSE question_count + 1 END,
+        question_window_start = CASE WHEN question_window_start IS NULL
+                                       OR question_window_start <= now() - interval '1 day'
+                                     THEN now() ELSE question_window_start END
+    WHERE id = :user_id
+      AND (question_window_start IS NULL
+           OR question_window_start <= now() - interval '1 day'
+           OR question_count < :limit)
+    RETURNING question_count
+""")
+
+
+def _use_question(db: DBSession, user: User):
+    """Count one question against the user's daily allowance (429 when used up).
+    Committed together with the question itself."""
+    limit = limits.MAX_QUESTIONS_PER_DAY
+    if not limit:
+        return
+    if db.execute(_USE_QUESTION, {"user_id": user.id, "limit": limit}).first():
+        return
+    remaining = db.scalar(
+        text("SELECT question_window_start + interval '1 day' - now() FROM users WHERE id = :id"),
+        {"id": user.id},
+    )
+    seconds = int(remaining.total_seconds()) if remaining else 0
+    when = f"{round(seconds / 3600)} hours" if seconds >= 90 * 60 else limits.minutes(seconds)
+    raise HTTPException(
+        429,
+        f"You've used all {limit} questions for today on this free demo. "
+        f"You can ask again in about {when}.",
+    )
+
+
+def _generation_error(exc: Exception) -> str:
+    """What to tell the user when Groq fails. Details stay in the server log."""
+    if isinstance(exc, RateLimitError):
+        return (
+            "The AI service's free usage limit has been reached. Please try again "
+            "in a few minutes (or tomorrow, if today's limit is used up)."
+        )
+    if isinstance(exc, AuthenticationError):
+        return "The AI service isn't set up correctly on the server. Please tell the site owner."
+    if isinstance(exc, APIConnectionError):
+        return "Couldn't reach the AI service. Please try again in a moment."
+    if isinstance(exc, APIStatusError) and exc.status_code >= 500:
+        return "The AI service is having problems right now. Please try again shortly."
+    return "Something went wrong while writing the answer. Please try again."
+
+
 @app.post("/query")
 def query(
     data: Query,
@@ -379,6 +531,8 @@ When summarizing a research paper:
         if not conv or conv.user_id != user.id:
             raise HTTPException(404, "Conversation not found")
 
+    _use_question(db, user)
+
     if conv is None:
         conv = Conversation(user_id=user.id, title=data.question[:100])
         db.add(conv)
@@ -476,15 +630,12 @@ When summarizing a research paper:
 
             yield sse("done", {})
 
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Groq generation failed for conversation %s",
                 conversation_id,
             )
-            yield sse(
-                "error",
-                {"message": "Generation failed. Check API logs."},
-            )
+            yield sse("error", {"message": _generation_error(exc)})
 
 
     return StreamingResponse(

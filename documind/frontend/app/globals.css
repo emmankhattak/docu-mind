@@ -300,6 +300,19 @@ button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visibl
 .wave-btn[aria-pressed="true"] { background: var(--accent-soft); color: #fff; }
 
 /* ==========================================================================
+   Server wake-up notice, document delete, creator initials
+   ========================================================================== */
+.wake-banner { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 45; width: min(560px, calc(100vw - 32px)); display: flex; align-items: flex-start; gap: 10px; padding: 12px 16px; border-radius: 12px; font-size: 14px; line-height: 1.5; color: var(--text); background: #1a2343; border: 1px solid var(--warning); box-shadow: var(--shadow); animation: fade-in .3s var(--ease); }
+.wake-banner svg { flex: none; margin-top: 3px; color: var(--warning); }
+.wake-banner strong { color: var(--warning); }
+.doc-list li { display: flex; align-items: flex-start; gap: 2px; }
+.doc-list li .doc { flex: 1; min-width: 0; }
+.doc-delete { flex: none; margin-top: 6px; opacity: .55; transition: opacity .15s var(--ease), color .15s var(--ease); }
+.doc-list li:hover .doc-delete, .doc-delete:focus-visible { opacity: 1; }
+.doc-delete:hover:not(:disabled) { color: var(--danger); }
+.developer-initials { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; font-size: 38px; font-weight: 700; letter-spacing: .04em; color: var(--text); background: linear-gradient(135deg, #3b4380, #222a4b); }
+
+/* ==========================================================================
    Responsive & reduced motion
    ========================================================================== */
 @media (max-width: 760px) {
@@ -318,7 +331,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visibl
   .suggestions-cards .suggestion { flex-direction: column; gap: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .empty-chat, .bubble, .passage-card, .toast, .modal, .modal-backdrop, .conv-menu, .wave-control { animation: none; }
+  .empty-chat, .bubble, .passage-card, .toast, .modal, .modal-backdrop, .conv-menu, .wave-control, .wake-banner { animation: none; }
   .typing-dots i, .wave-indicator[data-running="true"] i { animation: none; }
   .suggestion:hover:not(:disabled) { transform: none; }
 }
@@ -330,7 +343,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visibl
 @media print {
   @page { margin: 18mm 16mm; }
   body { background: #fff !important; color: #111; }
-  .wave-bg, .wave-control, .toaster, .modal-backdrop, .app[data-printing] { display: none !important; }
+  .wave-bg, .wave-control, .wake-banner, .toaster, .modal-backdrop, .app[data-printing] { display: none !important; }
   .print-view { display: block; color: #111; font: 11pt/1.6 Georgia, "Times New Roman", serif; }
   .print-header { margin-bottom: 18pt; padding-bottom: 8pt; border-bottom: 2px solid #222; }
   .print-brand { font: 600 9pt/1.4 Arial, sans-serif; letter-spacing: .12em; text-transform: uppercase; color: #555; }

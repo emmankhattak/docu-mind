@@ -16,7 +16,9 @@ def token(user_id):
 def current_user(credentials:HTTPAuthorizationCredentials=Depends(bearer),db:DBSession=Depends(get_db)):
     try:
         data=jwt.decode(credentials.credentials,os.environ["JWT_SECRET"],algorithms=["HS256"])
-        user=db.get(User,int(data["sub"]))
+        # Login tokens have no scope. Scoped tokens (the 10-minute PDF links)
+        # may only open their one PDF, never act as a login.
+        user=None if "scope" in data else db.get(User,int(data["sub"]))
     except (jwt.PyJWTError,ValueError,KeyError):
         user=None
     if not user: raise HTTPException(401,"Invalid token")

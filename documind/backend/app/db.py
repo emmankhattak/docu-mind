@@ -69,6 +69,10 @@ class User(Base):
     id = Column(Integer, primary_key=True)
     email = Column(String(255), unique=True, nullable=False)
     password_hash = Column(String(255), nullable=False)
+    # Daily question allowance (limits.MAX_QUESTIONS_PER_DAY). Stored on the user
+    # rather than counted from messages, so deleting chats doesn't reset it.
+    question_count = Column(Integer, nullable=False, default=0, server_default="0")
+    question_window_start = Column(DateTime(timezone=True), nullable=True)
 
 
 class Document(Base):
@@ -84,6 +88,9 @@ class Document(Base):
     page_count = Column(Integer, default=0)
     error = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # How many times processing has started. A PDF that is still unfinished
+    # after its retry probably crashed the server, so it isn't tried again.
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
 
 
 class Chunk(Base):
@@ -123,6 +130,9 @@ def init_db():
     # create_all doesn't add columns to tables that already exist
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS pdf_data BYTEA"))
+        conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS question_count INTEGER NOT NULL DEFAULT 0"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS question_window_start TIMESTAMPTZ"))
         # Conversation timestamps. Added without a default first so existing rows
         # stay NULL (unknown age), then the default applies to new rows only.
         for column in ("created_at", "updated_at"):

@@ -5,13 +5,22 @@ from concurrent.futures import ThreadPoolExecutor
 
 import fitz
 import numpy as np
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
 
 from .db import Session, Document, Chunk
 
 logger = logging.getLogger(__name__)
 
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+# Texts per model call. Small batches keep the model's working memory low:
+# measured peak ~270 MB with 4 vs ~370 MB with 16, at about the same speed.
+EMBED_BATCH = 4
+# Chunks embedded and written to the database per step, so a long PDF never
+# holds all of its chunks and vectors in memory at once.
+STORE_BATCH = 32
+# Processing starts at most this many times per document (first run + one
+# retry after a server restart).
+MAX_ATTEMPTS = 2
 # Defaults to backend/.models (that's /app/.models inside Docker)
 MODEL_CACHE = os.getenv("MODEL_CACHE") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".models"
@@ -57,21 +66,29 @@ def _get_model():
             if _model is None:
                 from fastembed import TextEmbedding
 
-                _model = TextEmbedding(EMBED_MODEL, cache_dir=MODEL_CACHE, threads=1)
+                # No CPU memory arena: ONNX Runtime would otherwise keep its
+                # largest working buffers allocated after every batch.
+                _model = TextEmbedding(
+                    EMBED_MODEL,
+                    cache_dir=MODEL_CACHE,
+                    threads=1,
+                    enable_cpu_mem_arena=False,
+                )
     return _model
 
 
 def embed(texts):
     if not texts:
         return []
-    vectors = np.array(list(_get_model().embed(texts, batch_size=16)), dtype=np.float32)
+    vectors = np.array(list(_get_model().embed(texts, batch_size=EMBED_BATCH)), dtype=np.float32)
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms[norms == 0] = 1
     return (vectors / norms).tolist()
 
 
 def split_text(text, max_chars=1100, overlap=180):
-    text = " ".join(text.split())
+    # Postgres text can't hold NUL characters, which some PDFs contain.
+    text = " ".join(text.replace("\x00", " ").split())
     if not text:
         return []
     out = []
@@ -89,46 +106,68 @@ def split_text(text, max_chars=1100, overlap=180):
     return out
 
 
+def _store_chunks(db, doc_id, items):
+    """Embed one batch of (page_number, text) pairs and insert them."""
+    if not items:
+        return 0
+    vectors = embed([content for _, content in items])
+    db.execute(
+        insert(Chunk),
+        [
+            {"document_id": doc_id, "page_number": page_number, "content": content, "embedding": vector}
+            for (page_number, content), vector in zip(items, vectors)
+        ],
+    )
+    return len(items)
+
+
 def ingest_pdf(doc_id):
     with Session() as db:
         doc = db.get(Document, doc_id)
         if not doc:
             return
 
+        # Processing that was cut off twice (the server stopped mid-way both
+        # times) most likely ran the server out of memory. Starting again would
+        # crash it again on every restart, taking the app down for everyone.
+        if (doc.attempts or 0) >= MAX_ATTEMPTS:
+            doc.status = "failed"
+            doc.error = (
+                "Processing was interrupted twice, so it was stopped. This PDF may be "
+                "too large for the server; try a smaller file or split it into parts."
+            )
+            db.commit()
+            logger.warning("Document %s failed after %s interrupted attempts", doc_id, doc.attempts)
+            return
+
+        doc.attempts = (doc.attempts or 0) + 1
         doc.status = "processing"
         doc.error = None
         db.commit()
 
         try:
+            # Re-running ingestion replaces old chunks instead of duplicating them.
+            db.execute(delete(Chunk).where(Chunk.document_id == doc_id))
+            db.commit()
+            # Each batch is committed on its own: no transaction stays open for
+            # the minutes a long PDF can take, so deleting the document
+            # meanwhile waits for one batch at most. Questions only use
+            # documents marked ready, so partial chunks are never searched.
+            stored = 0
             with open_pdf(doc) as pdf:
                 page_count = len(pdf)
-                items = [
-                    (page_index + 1, chunk)
-                    for page_index, page in enumerate(pdf)
-                    for chunk in split_text(page.get_text())
-                ]
+                batch = []
+                for page_index, page in enumerate(pdf):
+                    for chunk in split_text(page.get_text()):
+                        batch.append((page_index + 1, chunk))
+                        if len(batch) == STORE_BATCH:
+                            stored += _store_chunks(db, doc_id, batch)
+                            db.commit()
+                            batch = []
+                stored += _store_chunks(db, doc_id, batch)
 
-            if not items:
+            if not stored:
                 raise ValueError("No extractable text; scanned PDFs require OCR")
-
-            # Generate vectors in batches to avoid a large one-shot inference.
-            vectors = []
-            for start in range(0, len(items), 32):
-                vectors.extend(
-                    embed([content for _, content in items[start:start + 32]])
-                )
-
-            # Re-running ingestion replaces old chunks instead of duplicating them.
-            db.execute(delete(Chunk).where(Chunk.document_id == doc.id))
-            for (page_number, content), vector in zip(items, vectors):
-                db.add(
-                    Chunk(
-                        document_id=doc.id,
-                        page_number=page_number,
-                        content=content,
-                        embedding=vector,
-                    )
-                )
 
             doc.page_count = page_count
             doc.status = "ready"
@@ -137,7 +176,8 @@ def ingest_pdf(doc_id):
         except Exception as exc:
             db.rollback()
             doc = db.get(Document, doc_id)
-            if doc:
+            if doc:  # gone if it was deleted while processing
+                db.execute(delete(Chunk).where(Chunk.document_id == doc_id))
                 doc.status = "failed"
                 doc.error = str(exc)[:1000]
                 db.commit()

@@ -8,7 +8,7 @@ import remarkGfm from "remark-gfm";
 import rehypeSanitize from "rehype-sanitize";
 import {
   ArrowRight, CircleAlert, Download, ExternalLink, FileDown, FileText, LoaderCircle,
-  LogOut, Plus, Printer, Sparkles, Upload, User, X,
+  LogOut, Plus, Printer, Sparkles, Trash2, Upload, User, X,
 } from "lucide-react";
 import ConfirmDialog from "../components/ConfirmDialog";
 import ConversationList from "../components/ConversationList";
@@ -22,7 +22,9 @@ import { describeError, normalizeCitations, slugify } from "../lib/utils";
 
 
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+// Fixed at build time. Vercel builds refuse a missing or local value (see
+// next.config.mjs); the localhost fallback is only for running it yourself.
+const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
 const SESSION_EXPIRED = "Your session has expired. Please log in again.";
 
@@ -68,7 +70,9 @@ export default function Home() {
   // Documents uploaded in this session: auto-selected once they're ready.
   const pendingUploads = useRef<Set<number>>(new Set());
   const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const [docDeleteTarget, setDocDeleteTarget] = useState<Doc | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [serverWaking, setServerWaking] = useState(false);
   const [printJob, setPrintJob] = useState<PrintJob | null>(null);
 
   const readyDocCount = docs.filter(doc => doc.status === "ready").length;
@@ -108,6 +112,34 @@ export default function Home() {
 
     setToken(localStorage.getItem("documind_token") || "");
 
+  }, []);
+
+  // Free hosting puts the API to sleep when nobody uses it, and waking it takes
+  // a few minutes. Start waking it as soon as the page opens, and say so if it
+  // is slow, instead of leaving buttons that seem to do nothing.
+  useEffect(() => {
+    let cancelled = false;
+    const slow = window.setTimeout(() => { if (!cancelled) setServerWaking(true); }, 3000);
+    (async () => {
+      const started = Date.now();
+      let awake = false;
+      while (!cancelled && !awake && Date.now() - started < 5 * 60_000) {
+        try {
+          // AbortSignal.timeout is missing in older browsers (e.g. Safari 15).
+          const signal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(45_000) : undefined;
+          const response = await fetch(API + "/health", { cache: "no-store", signal });
+          awake = response.ok;
+        } catch {
+          // Still starting up: try again shortly.
+        }
+        if (!awake) await new Promise(resolve => window.setTimeout(resolve, 4000));
+      }
+      window.clearTimeout(slow);
+      if (cancelled) return;
+      setServerWaking(false);
+      if (!awake) setError("The server isn't responding right now. Please try again in a few minutes.");
+    })();
+    return () => { cancelled = true; window.clearTimeout(slow); };
   }, []);
 
 
@@ -157,7 +189,7 @@ export default function Home() {
 
       if (err instanceof SessionExpiredError) return;
 
-      setError(String(err));
+      setError(describeError(err));
 
     }
 
@@ -211,7 +243,7 @@ export default function Home() {
 
     } catch (err) {
 
-      setError(String(err));
+      setError(describeError(err));
 
     }
 
@@ -405,7 +437,7 @@ export default function Home() {
       }
     } catch (err) {
       if (err instanceof SessionExpiredError) return;
-      setError(String(err));
+      setError(describeError(err));
       updateAnswer(message => ({
         ...message,
         content: message.content || "Unable to generate an answer.",
@@ -423,7 +455,7 @@ export default function Home() {
 
     if (!tab) {
 
-      setError("Allow pop-ups for localhost:3000 to open PDFs.");
+      setError("Allow pop-ups for this site to open PDFs.");
 
       return;
 
@@ -455,7 +487,7 @@ export default function Home() {
 
       if (err instanceof SessionExpiredError) return;
 
-      setError(`Could not open PDF: ${String(err)}`);
+      setError(`Could not open PDF: ${describeError(err)}`);
 
     }
 
@@ -628,6 +660,32 @@ export default function Home() {
     }
   }
 
+  async function confirmDeleteDocument() {
+    if (!docDeleteTarget || deleting) return;
+    const target = docDeleteTarget;
+    setDeleting(true);
+    try {
+      const response = await fetch(`${API}/documents/${target.id}`, {
+        method: "DELETE",
+        headers: { Authorization: "Bearer " + token },
+      });
+      if (response.status === 401) throw sessionExpired();
+      // 404 means it's already gone (e.g. deleted in another tab): treat as deleted.
+      if (!response.ok && response.status !== 404) throw new Error((await response.text()).slice(0, 250));
+      setDocs(prev => prev.filter(doc => doc.id !== target.id));
+      setSelected(prev => prev.filter(id => id !== target.id));
+      pendingUploads.current.delete(target.id);
+      setPassage(prev => (prev && prev.document_id === target.id ? null : prev));
+      setDocDeleteTarget(null);
+      toast(`Deleted “${target.filename}”.`, "success");
+    } catch (err) {
+      if (err instanceof SessionExpiredError) return;
+      toast(`Couldn't delete the document: ${describeError(err)}`, "error");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   function logout() {
     localStorage.removeItem("documind_token");
     setToken("");
@@ -639,6 +697,7 @@ export default function Home() {
     setPassage(null);
     setError("");
     setDeleteTarget(null);
+    setDocDeleteTarget(null);
     pendingUploads.current.clear();
   }
 
@@ -660,7 +719,7 @@ export default function Home() {
 
       if (err instanceof SessionExpiredError) return;
 
-      setError(String(err));
+      setError(describeError(err));
 
     }
 
@@ -668,10 +727,22 @@ export default function Home() {
 
 
 
+  const wakeBanner = serverWaking ? (
+    <div className="wake-banner" role="status">
+      <LoaderCircle size={16} className="spin" aria-hidden="true" />
+      <span>
+        <strong>Starting the server…</strong> This free demo sleeps when nobody is using it,
+        so the first visit can take up to 3 minutes. You can start typing meanwhile.
+      </span>
+    </div>
+  ) : null;
+
   if (!token) {
 
     return (
 
+      <>
+      {wakeBanner}
       <div className="card auth">
 
         <h1>✦ DocuMind</h1>
@@ -684,7 +755,7 @@ export default function Home() {
 
           <input type="email" placeholder="Email" value={email} onChange={event => setEmail(event.target.value)} required />
 
-          <input type="password" placeholder="Password (8+ characters)" value={password} onChange={event => setPassword(event.target.value)} required />
+          <input type="password" placeholder="Password (8+ characters)" value={password} onChange={event => setPassword(event.target.value)} maxLength={128} required />
 
           <button type="submit" style={{ width: "100%" }}>{signup ? "Sign up" : "Log in"}</button>
 
@@ -700,6 +771,7 @@ export default function Home() {
         <div className="auth-credit">Created by <strong>Emman Khattak</strong> · <a href="https://github.com/emmankhattak" target="_blank" rel="noopener noreferrer">GitHub ↗</a></div>
 
       </div>
+      </>
 
     );
 
@@ -717,6 +789,7 @@ export default function Home() {
 
   return (
     <>
+    {wakeBanner}
     <div className="app" data-printing={printJob ? "true" : undefined}>
 
       <aside className="sidebar">
@@ -767,7 +840,7 @@ export default function Home() {
             </span>
             <span className="dropzone-text">
               <strong>{uploading ? "Uploading…" : "Upload a PDF"}</strong>
-              <small>Drop a file here or browse · up to 25 MB</small>
+              <small>Drop a file here or browse · up to 25 MB, 100 pages</small>
             </span>
           </label>
 
@@ -796,6 +869,16 @@ export default function Home() {
                       {doc.error && <small className="error">{doc.error}</small>}
                     </span>
                   </label>
+                  <button
+                    type="button"
+                    className="icon-btn doc-delete"
+                    aria-label={`Delete document “${doc.filename}”`}
+                    title="Delete document"
+                    disabled={busy}
+                    onClick={() => setDocDeleteTarget(doc)}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                  </button>
                 </li>
               ))}
             </ul>
@@ -972,8 +1055,8 @@ export default function Home() {
         )}
 
       <footer className="developer-footer">
-        <div className="developer-portrait" aria-label="Portrait of Emman Khattak">
-          <img src="/emman-khattak.png" alt="Emman Khattak" />
+        <div className="developer-portrait" aria-hidden="true">
+          <span className="developer-initials">EK</span>
         </div>
         <div className="developer-details">
           <span className="brand-eyebrow">MEET THE CREATOR</span>
@@ -1000,6 +1083,18 @@ export default function Home() {
     >
       <p>“{deleteTarget?.title}” and all of its messages will be permanently deleted. This can&apos;t be undone.</p>
       <p className="muted">Your uploaded documents are not affected.</p>
+    </ConfirmDialog>
+
+    <ConfirmDialog
+      open={docDeleteTarget !== null}
+      title="Delete this document?"
+      confirmLabel="Delete document"
+      busy={deleting}
+      onCancel={() => setDocDeleteTarget(null)}
+      onConfirm={() => void confirmDeleteDocument()}
+    >
+      <p>“{docDeleteTarget?.filename}” and its search index will be permanently deleted. This can&apos;t be undone.</p>
+      <p className="muted">Chats that cited it keep their text, but their links to its pages will stop working.</p>
     </ConfirmDialog>
 
     <Toaster toasts={toasts} onDismiss={dismissToast} />
