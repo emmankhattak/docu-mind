@@ -1,13 +1,16 @@
 import json
 import logging
 import os
+import datetime
+import jwt
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from groq import Groq
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
@@ -15,7 +18,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from .auth import current_user, get_db, hasher, token
 from .db import Chunk, Conversation, Document, Message, User, init_db
-from .tasks import embed, ingest_pdf
+from .tasks import embed, enqueue_ingest, open_pdf, resume_unfinished
 
 logger = logging.getLogger(__name__)
 
@@ -23,13 +26,18 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app):
     init_db()
+    resume_unfinished()
     yield
 
 
 app = FastAPI(title="DocuMind API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:3000").split(","),
+    allow_origins=[
+        o.strip().rstrip("/")
+        for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+        if o.strip()
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -97,31 +105,26 @@ async def upload(
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(400, "PDF required")
 
-    path = Path("/app/uploads") / (str(uuid.uuid4()) + ".pdf")
-    total = 0
-    with path.open("wb") as out:
-        while part := await file.read(1024 * 1024):
-            total += len(part)
-            if total > 25 * 1024 * 1024:
-                path.unlink(missing_ok=True)
-                raise HTTPException(413, "25MB limit")
-            out.write(part)
+    data = bytearray()
+    while part := await file.read(1024 * 1024):
+        data += part
+        if len(data) > 25 * 1024 * 1024:
+            raise HTTPException(413, "25MB limit")
 
-    with path.open("rb") as inp:
-        if inp.read(5) != b"%PDF-":
-            path.unlink(missing_ok=True)
-            raise HTTPException(400, "Invalid PDF")
+    if not data.startswith(b"%PDF-"):
+        raise HTTPException(400, "Invalid PDF")
 
     doc = Document(
         user_id=user.id,
         filename=Path(file.filename).name[:255],
-        filepath=str(path),
+        filepath=str(uuid.uuid4()) + ".pdf",
+        pdf_data=bytes(data),
         status="queued",
     )
     db.add(doc)
     db.commit()
     db.refresh(doc)
-    ingest_pdf.delay(doc.id)
+    enqueue_ingest(doc.id)
     return {"id": doc.id, "status": doc.status}
 
 
@@ -152,9 +155,11 @@ def page_text(
     doc = db.get(Document, doc_id)
     if not doc or doc.user_id != user.id:
         raise HTTPException(404)
-    import fitz
-
-    with fitz.open(doc.filepath) as pdf:
+    try:
+        pdf = open_pdf(doc)
+    except FileNotFoundError:
+        raise HTTPException(404, "PDF file missing")
+    with pdf:
         if page < 1 or page > len(pdf):
             raise HTTPException(404)
         return {
@@ -173,10 +178,61 @@ def view_pdf(
     doc = db.get(Document, doc_id)
     if not doc or doc.user_id != user.id:
         raise HTTPException(404, "Document not found")
+    return _pdf_response(doc)
 
+
+@app.get("/documents/{doc_id}/pdf-link")
+def pdf_link(
+    doc_id: int,
+    user: User = Depends(current_user),
+    db: DBSession = Depends(get_db),
+):
+    """Short-lived link the browser can open directly in its PDF viewer.
+    A plain URL works far more reliably than a blob: URL in a new tab, and
+    the #page=N fragment is honoured."""
+    doc = db.get(Document, doc_id)
+    if not doc or doc.user_id != user.id:
+        raise HTTPException(404, "Document not found")
+    link_token = jwt.encode(
+        {
+            "sub": str(user.id),
+            "doc": doc_id,
+            "scope": "pdf",
+            "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=10),
+        },
+        os.environ["JWT_SECRET"],
+        algorithm="HS256",
+    )
+    return {"url": f"/documents/{doc_id}/file?t={link_token}"}
+
+
+@app.get("/documents/{doc_id}/file")
+def pdf_file(doc_id: int, t: str, db: DBSession = Depends(get_db)):
+    try:
+        data = jwt.decode(t, os.environ["JWT_SECRET"], algorithms=["HS256"])
+    except jwt.PyJWTError:
+        raise HTTPException(401, "Link expired, click the source again")
+    if data.get("scope") != "pdf" or data.get("doc") != doc_id:
+        raise HTTPException(401, "Invalid link")
+    doc = db.get(Document, doc_id)
+    if not doc or str(doc.user_id) != data.get("sub"):
+        raise HTTPException(404, "Document not found")
+    return _pdf_response(doc)
+
+
+def _pdf_response(doc):
+    if doc.pdf_data:
+        safe_name = quote(doc.filename)
+        return Response(
+            content=doc.pdf_data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"inline; filename*=UTF-8''{safe_name}"},
+        )
+
+    # Documents uploaded before PDFs moved into Postgres
     pdf_path = Path(doc.filepath)
     if not pdf_path.is_file():
-        raise HTTPException(404, "PDF file missing")
+        raise HTTPException(404, "PDF file missing, please re-upload it")
 
     return FileResponse(
         path=str(pdf_path),

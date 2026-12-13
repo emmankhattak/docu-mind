@@ -6,7 +6,8 @@ pgvector==0.4.1
 redis==5.2.1
 celery==5.5.2
 PyMuPDF==1.25.5
-sentence-transformers==4.1.0
+fastembed==0.9.1
+numpy
 groq==0.22.0
 python-multipart==0.0.20
 PyJWT==2.10.1

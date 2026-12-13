@@ -344,7 +344,9 @@ export default function Home() {
 
       tab.document.title = "Loading PDF...";
 
-      const response = await fetch(`${API}/documents/${documentId}/pdf`, {
+      // Ask the API for a short-lived direct link, then let the browser's own
+      // PDF viewer open it. More reliable than a blob: URL, and #page works.
+      const response = await fetch(`${API}/documents/${documentId}/pdf-link`, {
 
         headers: { Authorization: `Bearer ${token}` },
 
@@ -352,15 +354,9 @@ export default function Home() {
 
       if (!response.ok) throw new Error(`PDF request failed (${response.status})`);
 
-      const blob = await response.blob();
+      const { url } = await response.json();
 
-      const url = URL.createObjectURL(blob);
-
-      tab.location.replace(`${url}#page=${page}`);
-
-      // Keep the blob alive for the browser PDF viewer.
-
-      setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
+      tab.location.replace(`${API}${url}#page=${page}`);
 
     } catch (err) {
 
